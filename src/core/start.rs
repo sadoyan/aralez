@@ -4,7 +4,7 @@ use crate::tls::load;
 use crate::tls::load::CertificateConfig;
 use crate::utils::folder_watch;
 use crate::utils::tools::*;
-use crate::utils::types::{Extraparams, Headers, UpstreamsMap, UpstreamsIdMap};
+use crate::utils::types::{Extraparams, Headers, UpstreamsIdMap, UpstreamsMap};
 use arc_swap::ArcSwap;
 use log::info;
 use pingora::tls::ssl::{SslAlert, SslRef};
@@ -14,13 +14,13 @@ use pingora_core::prelude::{Opt, background_service};
 use pingora_core::protocols::TcpKeepalive;
 use pingora_core::server::Server;
 use privdrop::reexports::libc::SIGQUIT;
+use rustc_hash::FxHashMap;
 use rustls::crypto::ring::default_provider;
 use sd_notify::NotifyState;
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
 };
-use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -38,7 +38,6 @@ pub fn run() {
     let mut server = Server::new(parameters).die("Failed to start the server:");
     server.bootstrap();
 
-    let uf_config: Arc<ArcSwap<UpstreamsMap>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
     let ff_config: Arc<ArcSwap<UpstreamsMap>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
     let im_config: Arc<ArcSwap<UpstreamsIdMap>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
     let ch_config: Arc<ArcSwap<Headers>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
@@ -56,7 +55,6 @@ pub fn run() {
     let cfg = Arc::new(maincfg);
 
     let lb = LB {
-        ump_upst: uf_config,
         ump_full: ff_config,
         ump_byid: im_config,
         config: cfg.clone(),

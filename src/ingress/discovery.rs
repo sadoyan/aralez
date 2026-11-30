@@ -19,7 +19,6 @@ pub struct APIUpstreamProvider {
     pub upstreams_file: String,
     pub file_server_address: Option<String>,
     pub file_server_folder: Option<String>,
-    pub current_upstreams: Arc<ArcSwap<UpstreamsMap>>,
     pub full_upstreams: Arc<ArcSwap<UpstreamsMap>>,
 }
 
@@ -43,7 +42,7 @@ pub trait Discovery {
 #[async_trait]
 impl Discovery for APIUpstreamProvider {
     async fn start(&self, toreturn: Sender<Configuration>) {
-        webserver::run_server(self, toreturn, self.current_upstreams.clone(), self.full_upstreams.clone()).await;
+        webserver::run_server(self, toreturn, self.full_upstreams.clone()).await;
     }
 }
 

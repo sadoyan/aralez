@@ -1,10 +1,11 @@
 use crate::auth::jwt::Claims;
 use crate::ingress::APIUpstreamProvider;
 use crate::tls::acme::http01::{acme_create, acme_order, http01_challenge};
-use crate::utils::lazylock::NODE_STATUS;
+use crate::utils::buildroutes::collapse_slashes;
+use crate::utils::lazylock::{NODE_STATUS, UPSTREAMS};
 use crate::utils::metrics::{MEMORY_USAGE, OPEN_FILES, get_memory_usage, get_open_files};
-use crate::utils::tools::{Die, upstreams_liveness_json, upstreams_to_json};
-use crate::utils::types::{Config, Configuration, UpstreamsMap};
+use crate::utils::tools::Die;
+use crate::utils::types::{Config, Configuration, InnerMap, InnerMapForJson, Pool, UpstreamSnapshotForJson, UpstreamsMap};
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -17,13 +18,13 @@ use axum::{Json, Router};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use log::{debug, error, info, warn};
 use prometheus::{Encoder, TextEncoder, gather};
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 use signal_hook::{consts::SIGQUIT, iterator::Signals};
-use rustc_hash::FxHashMap;
 use std::net::SocketAddr;
-use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -44,16 +45,10 @@ pub struct AppState {
     config_sender: mpsc::Sender<Configuration>,
     config_api_enabled: bool,
     pub full_upstreams: Arc<ArcSwap<UpstreamsMap>>,
-    pub current_upstreams: Arc<ArcSwap<UpstreamsMap>>,
 }
 
 #[allow(unused_mut)]
-pub async fn run_server(
-    config: &APIUpstreamProvider,
-    mut to_return: mpsc::Sender<Configuration>,
-    upstreams_curr: Arc<ArcSwap<UpstreamsMap>>,
-    upstreams_full: Arc<ArcSwap<UpstreamsMap>>,
-) {
+pub async fn run_server(config: &APIUpstreamProvider, mut to_return: mpsc::Sender<Configuration>, upstreams_full: Arc<ArcSwap<UpstreamsMap>>) {
     let credsfile = config.config_dir.clone() + "/acme_credentials.json";
     let app_state = AppState {
         master_key: config.masterkey.clone(),
@@ -62,7 +57,6 @@ pub async fn run_server(
         upstreams_file: config.upstreams_file.clone(),
         config_sender: to_return.clone(),
         config_api_enabled: config.config_api_enabled,
-        current_upstreams: upstreams_curr,
         full_upstreams: upstreams_full,
         acme_dns_provider: config.acme_dns_provider.clone(),
     };
@@ -266,38 +260,6 @@ async fn metrics() -> impl IntoResponse {
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n").into_response())
 }
 
-#[allow(clippy::needless_return)]
-async fn status(State(st): State<AppState>, Query(params): Query<FxHashMap<String, String>>) -> impl IntoResponse {
-    if params.contains_key("live") {
-        // Load guards from the ArcSwap containers
-        let full_guard = st.full_upstreams.load();
-        let current_guard = st.current_upstreams.load();
-        let r = upstreams_liveness_json(&full_guard, current_guard.as_ref());
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/json")
-            .body(Body::from(format!("{}", r)))
-            .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n").into_response());
-    }
-    if params.contains_key("all") {
-        // Load the current guard for the all/upstreams JSON view
-        let current_guard = st.current_upstreams.load();
-
-        let resp = upstreams_to_json(current_guard.deref());
-        match resp {
-            Ok(j) => {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(j))
-                    .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n").into_response());
-            }
-            Err(e) => return (StatusCode::BAD_GATEWAY, format!("Internal Server Error {}\n", e)).into_response(),
-        }
-    }
-    (StatusCode::INTERNAL_SERVER_ERROR, "Parameter mismatch\n").into_response()
-}
-
 pub async fn port_is_available(name: &str, address: &str) -> TcpListener {
     let addr = SocketAddr::from_str(address).unwrap_or_else(|e| panic!("{}: Invalid address format: {:?}", name, e));
     let t = Duration::from_secs(2);
@@ -313,6 +275,128 @@ pub async fn port_is_available(name: &str, address: &str) -> TcpListener {
             }
         }
     }
+}
+fn collect_live_servers<'a>(pool: &'a Pool, out: &mut Vec<&'a Arc<InnerMap>>) {
+    let mut cur = Some(pool);
+    while let Some(p) = cur {
+        out.extend(p.servers.iter());
+        cur = p.parent.as_deref();
+    }
+}
+
+fn liveness_json_from_router(configured: &UpstreamsMap) -> serde_json::Value {
+    let routers = UPSTREAMS.load();
+    let mut result = serde_json::Map::new();
+
+    for (hostname, configured_paths) in configured.iter() {
+        let Some(host_router) = routers.get(hostname.as_ref()) else {
+            continue;
+        };
+        let mut paths_json = serde_json::Map::new();
+
+        for (path_key, (configured_backends, _)) in configured_paths.iter() {
+            let norm = collapse_slashes(path_key.as_ref());
+            let Ok(matched) = host_router.at(norm.as_ref()) else {
+                continue;
+            };
+
+            let mut live_servers = Vec::new();
+            collect_live_servers(matched.value.as_ref(), &mut live_servers);
+
+            let backends_json: Vec<serde_json::Value> = configured_backends
+                .iter()
+                .filter(|backend| live_servers.iter().any(|b| b.address == backend.address && b.port == backend.port))
+                .map(|backend| {
+                    serde_json::json!({
+                        "address": &*backend.address,
+                        "port": backend.port,
+                        "alive": true
+                    })
+                })
+                .collect();
+
+            if !backends_json.is_empty() {
+                paths_json.insert(path_key.to_string(), serde_json::json!({ "backends": backends_json }));
+            }
+        }
+
+        if !paths_json.is_empty() {
+            result.insert(hostname.as_ref().to_string(), serde_json::Value::Object(paths_json));
+        }
+    }
+
+    serde_json::Value::Object(result)
+}
+
+fn all_json_from_router(configured: &UpstreamsMap) -> serde_json::Result<String> {
+    let routers = UPSTREAMS.load();
+    let mut outer: FxHashMap<String, FxHashMap<String, UpstreamSnapshotForJson>> = FxHashMap::default();
+
+    for (hostname, configured_paths) in configured.iter() {
+        let Some(host_router) = routers.get(hostname.as_ref()) else {
+            continue;
+        };
+        let mut inner_map = FxHashMap::default();
+
+        for (path_key, _) in configured_paths.iter() {
+            let norm = collapse_slashes(path_key.as_ref());
+            if let Ok(matched) = host_router.at(norm.as_ref()) {
+                let pool = matched.value.as_ref();
+                inner_map.insert(
+                    path_key.to_string(),
+                    UpstreamSnapshotForJson {
+                        backends: pool
+                            .servers
+                            .iter()
+                            .map(|a| InnerMapForJson {
+                                address: a.address.to_string(),
+                                port: a.port,
+                                is_ssl: a.is_ssl,
+                                is_http2: a.is_http2,
+                                to_https: a.to_https,
+                                rate_limit: a.rate_limit,
+                                x4xx_limit: a.x4xx_limit,
+                                healthcheck: a.healthcheck,
+                            })
+                            .collect(),
+                        requests: pool.index.load(Ordering::Relaxed),
+                    },
+                );
+            }
+        }
+
+        if !inner_map.is_empty() {
+            outer.insert(hostname.as_ref().to_string(), inner_map);
+        }
+    }
+
+    serde_json::to_string(&outer)
+}
+
+async fn status(State(st): State<AppState>, Query(params): Query<FxHashMap<String, String>>) -> impl IntoResponse {
+    if params.contains_key("live") {
+        let full_guard = st.full_upstreams.load();
+        let r = liveness_json_from_router(&full_guard);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Body::from(r.to_string()))
+            .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n").into_response());
+    }
+    if params.contains_key("all") {
+        let full_guard = st.full_upstreams.load();
+        match all_json_from_router(&full_guard) {
+            Ok(j) => {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(j))
+                    .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n").into_response());
+            }
+            Err(e) => return (StatusCode::BAD_GATEWAY, format!("Internal Server Error {}\n", e)).into_response(),
+        }
+    }
+    (StatusCode::INTERNAL_SERVER_ERROR, "Parameter mismatch\n").into_response()
 }
 
 // -- ⚝ by Dave -- in NeoVim ⚝ --

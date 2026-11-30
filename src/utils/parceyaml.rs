@@ -270,7 +270,7 @@ async fn populate_file_upstreams(config: &mut Configuration, parsed: &Config) {
 
         if is_first_run() {
             clone_dashmap_into(&imtdashmap, &mut config.upstreams);
-            let _ = build_router(clone_upstreams(&config.upstreams));
+            let _ = build_router(clone_upstreams(&imtdashmap));
             mark_not_first_run();
         } else {
             let r = healthcheck::initiate_upstreams(&imtdashmap, "HEAD").await;

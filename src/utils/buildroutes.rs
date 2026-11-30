@@ -111,19 +111,21 @@ fn to_pattern(s: &str) -> String {
     }
     out
 }
+
 pub fn norm_path(path: &str) -> &str {
     let p = path.trim_end_matches('/');
     if p.is_empty() { "/" } else { p }
 }
-
 pub fn collapse_slashes(path: &str) -> Cow<'_, str> {
     if !path.contains("//") {
         return Cow::Borrowed(path);
     }
-    let mut out = String::with_capacity(path.len());
+
+    let mut out = Vec::with_capacity(path.len());
     let mut prev_slash = false;
-    for c in path.chars() {
-        if c == '/' {
+
+    for &b in path.as_bytes() {
+        if b == b'/' {
             if prev_slash {
                 continue;
             }
@@ -131,10 +133,12 @@ pub fn collapse_slashes(path: &str) -> Cow<'_, str> {
         } else {
             prev_slash = false;
         }
-        out.push(c);
+
+        out.push(b);
     }
-    Cow::Owned(out)
+    Cow::Owned(unsafe { String::from_utf8_unchecked(out) })
 }
+
 fn patterns_for(path: &str) -> Vec<String> {
     if path.is_empty() {
         return vec!["/".into(), "/{*rest}".into()];

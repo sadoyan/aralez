@@ -2,7 +2,7 @@ use crate::auth::authenticate;
 use crate::cache::types::GLOBAL_STORAGE;
 use crate::core::gethosts::{GetHost, GetHostsReturHeaders};
 use crate::logging::core::access_log;
-use crate::utils::lazylock::{CACHE_LOCK, CACHE_TTL, EVICTION, LOCALHOST, RATE_LIMITER, REQUESTS_4XX, REVERSE_STORE};
+use crate::utils::lazylock::{CACHE_LOCK, CACHE_TTL, EVICTION, LOCALHOST, RATE_LIMITER, REQUESTS_4XX, REVERSE_STORE, UPSTREAMS};
 use crate::utils::metrics::*;
 use crate::utils::types::{AppConfig, Extraparams, Headers, InnerMap, UpstreamsIdMap, UpstreamsMap};
 use arc_swap::ArcSwap;
@@ -27,7 +27,6 @@ use tokio::time::Instant;
 thread_local! {static IP_BUFFER: RefCell<String> = RefCell::new(String::with_capacity(50));}
 #[derive(Clone)]
 pub struct LB {
-    pub ump_upst: Arc<ArcSwap<UpstreamsMap>>,
     pub ump_full: Arc<ArcSwap<UpstreamsMap>>,
     pub ump_byid: Arc<ArcSwap<UpstreamsIdMap>>,
     pub client_headers: Arc<ArcSwap<Headers>>,
@@ -130,7 +129,7 @@ impl ProxyHttp for LB {
             return Ok(true);
         };
         ACTIVE_SESSIONS.inc();
-        let hostname = return_header_host_from_upstream(session, &self.ump_upst);
+        let hostname = return_header_host_from_upstream(session);
         _ctx.hostname = hostname;
         let mut backend_id = None;
         if _ctx.extraparams.sticky_sessions > 0 {
@@ -147,9 +146,7 @@ impl ProxyHttp for LB {
         match _ctx.hostname.as_ref() {
             None => return Ok(false),
             Some(host) => {
-                // let wow = Instant::now();
                 let optioninnermap = self.get_host(host, session.req_header().uri.path(), backend_id);
-                // println!(" => {:?}", wow.elapsed());
                 match optioninnermap {
                     None => return Ok(false),
                     Some(ref innermap) => {
@@ -372,14 +369,15 @@ impl ProxyHttp for LB {
         access_log(response_code, &self.request_summary(session, ctx), session).await;
     }
 }
-
-fn return_header_host_from_upstream(session: &Session, ump_upst: &Arc<ArcSwap<UpstreamsMap>>) -> Option<Arc<str>> {
+pub fn return_header_host_from_upstream(session: &Session) -> Option<Arc<str>> {
     let host_str = if session.is_http2() {
         session.req_header().uri.host()?
     } else {
         let h = session.req_header().headers.get("host")?.to_str().ok()?;
         h.split_once(':').map_or(h, |(host, _)| host)
     };
-    let map = ump_upst.load();
-    map.get_key_value(host_str).or_else(|| map.get_key_value("DEFAULT")).map(|(k, _)| k.clone())
+
+    let map = UPSTREAMS.load();
+
+    map.get_key_value(host_str).or_else(|| map.get_key_value("DEFAULT")).map(|(k, _)| Arc::clone(k))
 }

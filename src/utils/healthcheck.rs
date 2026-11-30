@@ -1,7 +1,7 @@
 use crate::utils::buildroutes::build_router;
 use crate::utils::deser::{send_to_worker, serialize_config};
 use crate::utils::hcclient::{HttpClientRequest, httpclient};
-use crate::utils::lazylock::{IM_A_MASTER, NODE_STATUS, REVERSE_STORE};
+use crate::utils::lazylock::{GLOBAL_PARAMS, IM_A_MASTER, NODE_STATUS, REVERSE_STORE};
 use crate::utils::tools::*;
 use crate::utils::types::{InnerMap, UpstreamsIdMap, UpstreamsMap};
 use arc_swap::ArcSwap;
@@ -17,9 +17,8 @@ use tokio_native_tls::native_tls::TlsConnector;
 
 const EMPTY_PAYLOAD: Bytes = Bytes::from_static(b"");
 
-pub async fn hc2(upslist: Arc<ArcSwap<UpstreamsMap>>, fullist: Arc<ArcSwap<UpstreamsMap>>, idlist: Arc<ArcSwap<UpstreamsIdMap>>, params: (&str, u64)) {
-    let mut period = interval(Duration::from_secs(params.1));
-
+pub async fn hc2(fullist: Arc<ArcSwap<UpstreamsMap>>, idlist: Arc<ArcSwap<UpstreamsIdMap>>, method: String, interval_secs: u64) {
+    let mut period = interval(Duration::from_secs(interval_secs));
     if let Some(member) = NODE_STATUS.get() {
         if let Some(mbr) = member.as_ref() {
             match mbr.as_ref() {
@@ -34,71 +33,64 @@ pub async fn hc2(upslist: Arc<ArcSwap<UpstreamsMap>>, fullist: Arc<ArcSwap<Upstr
             }
         }
     }
-
+    let mut prev_live: Option<Arc<UpstreamsMap>> = None;
     loop {
         tokio::select! {
             _ = period.tick() => {
-                let fullist_guard = fullist.load();
-                let totest = initiate_upstreams(&fullist_guard, params.0).await;
-                let current_ups = upslist.load();
-                if !compare_dashmaps(&totest, &current_ups) {
-                    let current_guard = idlist.load();
-                    let mut new_idmap = (**current_guard).clone();
-                    clone_idmap_into(&totest, &mut new_idmap);
-                    idlist.store(Arc::new(new_idmap));
-                    let _= build_router(clone_upstreams(&totest));
-                    upslist.store(Arc::new(totest));
+                let totest = {
+                    let fullist_guard = fullist.load();
+                    initiate_upstreams(&fullist_guard, method.as_str()).await
+                };
+
+                let changed = match &prev_live {
+                    Some(prev) => !compare_dashmaps(&totest, prev.as_ref()),
+                    None => true,
+                };
+
+                if changed {
+                    let sticky_enabled = GLOBAL_PARAMS
+                        .read()
+                        .ok()
+                        .map_or(false, |cfg| cfg.extraparams.sticky_sessions > 0);
+
+                    if sticky_enabled {
+                        let mut new_idmap = FxHashMap::default();
+                        clone_idmap_into(&totest, &mut new_idmap);
+                        idlist.store(Arc::new(new_idmap));
+                    }
+
+                    let _ = build_router(clone_upstreams(&totest));
 
                     if let Some(true) = IM_A_MASTER.get() {
-                        let updated_guard = upslist.load();
-                        let binary_output = serialize_config(&updated_guard);
+                        let binary_output = serialize_config(&totest);
                         let _ = send_to_worker(binary_output).await;
                     }
 
+                    prev_live = Some(Arc::new(totest));
                     REVERSE_STORE.clear();
                 }
             }
         }
     }
-    /*
-     loop {
-         tokio::select! {
-             _ = period.tick() => {
-
-                 let fullist_guard = fullist.load();
-                 let totest = initiate_upstreams(&fullist_guard, params.0).await;
-                 let current_ups = upslist.load();
-                 if !compare_dashmaps(&totest, &current_ups) {
-                     upslist.store(Arc::new(totest));
-
-                     if let Some(true) = IM_A_MASTER.get() {
-                         let updated_guard = upslist.load();
-                         let binary_output = serialize_config(&updated_guard);
-                         let _ = send_to_worker(binary_output).await;
-                     }
-                     REVERSE_STORE.clear();
-                 }
-             }
-         }
-     }
-    */
 }
-pub(crate) async fn initiate_upstreams(fullist: &UpstreamsMap, method: &str) -> UpstreamsMap {
-    let mut totest: UpstreamsMap = FxHashMap::default();
-    let fclone = clone_upstreams(fullist);
-    for (key, val) in fclone.iter() {
-        let mut inner = FxHashMap::default();
 
-        for (pkey, pval) in val.iter() {
-            let mut innervec = Vec::new();
+pub(crate) async fn initiate_upstreams(configured: &UpstreamsMap, method: &str) -> UpstreamsMap {
+    let mut healthy: UpstreamsMap = FxHashMap::default();
 
-            for upstream in pval.0.iter() {
+    for (host, paths) in configured {
+        let mut healthy_paths = FxHashMap::default();
+
+        for (path, (servers, _)) in paths {
+            let mut live_servers = Vec::with_capacity(servers.len());
+
+            for upstream in servers {
                 let tls = if upstream.healthcheck {
-                    detect_tls(upstream.address.as_ref(), &upstream.port, key).await
+                    detect_tls(upstream.address.as_ref(), &upstream.port, host).await
                 } else {
                     upstream.is_ssl
                 };
-                let mut scheme = InnerMap {
+
+                let mut entry = InnerMap {
                     address: upstream.address.clone(),
                     port: upstream.port,
                     is_ssl: tls,
@@ -111,17 +103,17 @@ pub(crate) async fn initiate_upstreams(fullist: &UpstreamsMap, method: &str) -> 
                     authorization: upstream.authorization.clone(),
                 };
 
-                if scheme.healthcheck {
+                if entry.healthcheck {
                     let link = if tls {
-                        format!("https://{}:{}{}", upstream.address, upstream.port, pkey)
+                        format!("https://{}:{}{}", upstream.address, upstream.port, path)
                     } else {
-                        format!("http://{}:{}{}", upstream.address, upstream.port, pkey)
+                        format!("http://{}:{}{}", upstream.address, upstream.port, path)
                     };
                     let resp = httpclient(HttpClientRequest {
                         method,
                         tls,
-                        host: key,
-                        path: pkey,
+                        host,
+                        path,
                         address: upstream.address.as_ref(),
                         port: upstream.port,
                         url: link.as_str(),
@@ -131,19 +123,22 @@ pub(crate) async fn initiate_upstreams(fullist: &UpstreamsMap, method: &str) -> 
                     .await;
                     if resp.0 {
                         if resp.1 {
-                            scheme.is_http2 = resp.1;
+                            entry.is_http2 = true;
                         }
-                        innervec.push(Arc::from(scheme));
+                        live_servers.push(Arc::new(entry));
                     }
                 } else {
-                    innervec.push(Arc::from(scheme));
+                    live_servers.push(Arc::new(entry));
                 }
             }
-            inner.insert(pkey.clone(), (innervec, AtomicUsize::new(0)));
+
+            healthy_paths.insert(path.clone(), (live_servers, AtomicUsize::new(0)));
         }
-        totest.insert(key.clone(), inner);
+
+        healthy.insert(host.clone(), healthy_paths);
     }
-    totest
+
+    healthy
 }
 
 async fn detect_tls(ip: &str, port: &u16, sni: &str) -> bool {

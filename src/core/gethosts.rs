@@ -1,5 +1,5 @@
 use crate::core::proxyhttp::LB;
-use crate::utils::buildroutes::{collapse_slashes, find, norm_path};
+use crate::utils::buildroutes::{collapse_slashes, find};
 use crate::utils::lazylock::{CLIENT_HEADERS, SERVER_HEADERS, UPSTREAMS};
 use crate::utils::types::{HeaderEntries, InnerMap, Pool};
 use std::sync::Arc;
@@ -36,12 +36,8 @@ impl GetHost for LB {
     }
     fn get_host(&self, peer: &str, path: &str, backend_id: Option<&str>) -> Option<Arc<InnerMap>> {
         let guard = UPSTREAMS.load();
-
         let router = guard.get(peer)?;
-        let path = path.trim_end_matches('/');
-        let path = if path.is_empty() { "/" } else { path };
-        let p = collapse_slashes(path);
-        let mut cur: Option<&Pool> = Some(router.at(p.as_ref()).ok()?.value);
+        let mut cur: Option<&Pool> = Some(router.at(collapse_slashes(path).as_ref()).ok()?.value);
 
         while let Some(pool) = cur {
             if let Some(b) = self.pick_backend(&pool.servers, &pool.index, backend_id) {
@@ -54,13 +50,13 @@ impl GetHost for LB {
     fn get_header(&self, peer: &str, path: &str) -> Option<GetHostsReturHeaders> {
         let ce = CLIENT_HEADERS.load();
         let se = SERVER_HEADERS.load();
-        let path = norm_path(path);
+        let path = collapse_slashes(path);
 
-        let global_client = ce.get("GLOBAL_CLIENT_HEADERS").and_then(|r| find(r, path, |e: &HeaderEntries| !e.is_empty()));
-        let host_client = ce.get(peer).and_then(|r| find(r, path, |e: &HeaderEntries| !e.is_empty()));
+        let global_client = ce.get("GLOBAL_CLIENT_HEADERS").and_then(|r| find(r, path.as_ref(), |e: &HeaderEntries| !e.is_empty()));
+        let host_client = ce.get(peer).and_then(|r| find(r, path.as_ref(), |e: &HeaderEntries| !e.is_empty()));
 
-        let global_server = se.get("GLOBAL_SERVER_HEADERS").and_then(|r| find(r, path, |e: &HeaderEntries| !e.is_empty()));
-        let host_server = se.get(peer).and_then(|r| find(r, path, |e: &HeaderEntries| !e.is_empty()));
+        let global_server = se.get("GLOBAL_SERVER_HEADERS").and_then(|r| find(r, path.as_ref(), |e: &HeaderEntries| !e.is_empty()));
+        let host_server = se.get(peer).and_then(|r| find(r, path.as_ref(), |e: &HeaderEntries| !e.is_empty()));
 
         let client = match (global_client, host_client) {
             (None, None) => None,

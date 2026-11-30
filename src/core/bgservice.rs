@@ -14,6 +14,7 @@ use pingora_core::server::ShutdownWatch;
 use pingora_core::services::background::BackgroundService;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
@@ -66,9 +67,7 @@ impl BackgroundService for LB {
         let initial_config_content = std::fs::read_to_string(&self.config.upstreams_conf).unwrap_or_default();
         let parsed = crate::utils::parceyaml::load_configuration(&initial_config_content, "content").await;
         if let Some(serverlist) = parsed.0 {
-            let cloned_upstreams = deep_clone_upstreams(&serverlist.upstreams);
             let cloned_fpstreams = deep_clone_upstreams(&serverlist.upstreams);
-            self.ump_upst.store(Arc::new(cloned_upstreams));
             self.ump_full.store(Arc::new(cloned_fpstreams));
         }
 
@@ -81,9 +80,6 @@ impl BackgroundService for LB {
             certs_dir: certdir.clone(),
             file_server_address: self.config.file_server_address.clone(),
             file_server_folder: self.config.file_server_folder.clone(),
-
-            // Pass the ArcSwap containers directly
-            current_upstreams: self.ump_upst.clone(),
             full_upstreams: self.ump_full.clone(),
 
             acme_dns_provider: self.config.acme_dns_provider.clone(),
@@ -91,28 +87,20 @@ impl BackgroundService for LB {
 
         tokio::spawn(async move { api_load.start(tx_api).await });
 
-        let (hc_method, hc_interval) = (self.config.hc_method.clone(), self.config.hc_interval);
-        let im = self.ump_byid.clone();
-        let uu = self.ump_upst.clone();
-        let ff = self.ump_full.clone();
-        let method_str = hc_method.to_string();
-        let interval: u64 = hc_interval.to_string().parse().die("Unable to parse HC interval");
-        tokio::spawn(async move { healthcheck::hc2(uu, ff, im, (&method_str, interval)).await });
+        let hc_method = self.config.hc_method.clone();
+        let interval = u64::from(self.config.hc_interval);
+        let configured = self.ump_full.clone();
+        let idlist = self.ump_byid.clone();
+
+        tokio::spawn(async move {
+            healthcheck::hc2(configured, idlist, hc_method, interval).await;
+        });
 
         tokio::spawn(async move { calc_cache_metrics().await });
         let acme_provider = self.config.acme_dns_provider.clone();
         tokio::spawn(async move { refresh_order(certdir, confdir, acme_provider).await });
 
         init_cache(self.config.clone()).await;
-
-        // let al = &self.config.access_log.clone().unwrap_or("none".to_string());
-        // let _ = init_access_log(al.as_str()).await;
-
-        // if let Some(enabled) = self.config.log.clone() {
-        //     let al = &enabled.access.clone().unwrap_or("none".to_string());
-        //     let _ = init_access_log(al.as_str()).await;
-        //     init_access_logging(enabled.access).await;
-        // }
 
         loop {
             tokio::select! {
@@ -123,16 +111,11 @@ impl BackgroundService for LB {
                     let start = SystemTime::now().duration_since(UNIX_EPOCH).die(format!("ON {} {}", file!(), line!()).as_str());
                     if let Some(ss) = val {
                         let mut new_ump_full = FxHashMap::default();
-                        let mut new_ump_upst = FxHashMap::default();
                         let mut new_ump_byid = FxHashMap::default();
                         clone_dashmap_into(&ss.upstreams, &mut new_ump_full);
-                        clone_dashmap_into(&ss.upstreams, &mut new_ump_upst);
                         clone_idmap_into(&ss.upstreams, &mut new_ump_byid);
                         self.ump_full.store(Arc::new(new_ump_full));
-                        self.ump_upst.store(Arc::new(new_ump_upst));
                         self.ump_byid.store(Arc::new(new_ump_byid));
-
-                        // 2. Update extra configuration parameters
                         let current = self.extraparams.load_full();
                         let mut new = (*current).clone();
                         new.to_https = ss.extraparams.to_https;
@@ -171,25 +154,17 @@ impl BackgroundService for LB {
     }
 }
 
-use std::sync::atomic::Ordering;
-
 fn deep_clone_upstreams(original: &UpstreamsMap) -> UpstreamsMap {
     let mut new_map = FxHashMap::default();
 
     for (domain, paths) in original {
         let mut new_paths = FxHashMap::default();
         for (path, (backends, atomic_counter)) in paths {
-            // Load the current value from the old atomic counter
             let current_val = atomic_counter.load(Ordering::Relaxed);
-
-            // Create a fresh atomic counter with the loaded value
             let new_atomic = std::sync::atomic::AtomicUsize::new(current_val);
-
-            // Backends are Vec<Arc<InnerMap>>, so they can be cloned safely
             new_paths.insert(path.clone(), (backends.clone(), new_atomic));
         }
         new_map.insert(domain.clone(), new_paths);
     }
-
     new_map
 }
