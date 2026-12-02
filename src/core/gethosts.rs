@@ -5,6 +5,8 @@ use crate::utils::types::{HeaderEntries, InnerMap, Pool};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+static EMPTY_HEADERS: HeaderEntries = Vec::new();
+
 #[derive(Debug, Clone)]
 pub struct GetHostsReturHeaders {
     pub client_headers: Option<Vec<(String, Arc<str>)>>,
@@ -37,47 +39,107 @@ impl GetHost for LB {
     fn get_host(&self, peer: &str, path: &str, backend_id: Option<&str>) -> Option<Arc<InnerMap>> {
         let guard = UPSTREAMS.load();
         let router = guard.get(peer)?;
-        let mut cur: Option<&Pool> = Some(router.at(collapse_slashes(path).as_ref()).ok()?.value);
+        if let Some(ext) = path
+            .rsplit('/')
+            .next()
+            .and_then(|file| file.rsplit_once('.'))
+            .map(|(_, ext)| ext)
+            .filter(|ext| !ext.is_empty())
+        {
+            if let Ok(matched) = router.at(ext) {
+                if let Some(b) = self.pick_backend(&matched.value.servers, &matched.value.index, backend_id) {
+                    return Some(b);
+                }
+            }
+        }
 
+        let norm_path = collapse_slashes(path);
+        let mut cur: Option<&Arc<Pool>> = Some(router.at(norm_path.as_ref()).ok()?.value);
         while let Some(pool) = cur {
             if let Some(b) = self.pick_backend(&pool.servers, &pool.index, backend_id) {
                 return Some(b);
             }
-            cur = pool.parent.as_deref();
+            cur = pool.parent.as_ref();
         }
+
         None
     }
     fn get_header(&self, peer: &str, path: &str) -> Option<GetHostsReturHeaders> {
         let ce = CLIENT_HEADERS.load();
         let se = SERVER_HEADERS.load();
-        let path = collapse_slashes(path);
+        let norm = collapse_slashes(path);
+        let p = norm.as_ref();
+        let ext = extract_ext(p);
 
-        let global_client = ce.get("GLOBAL_CLIENT_HEADERS").and_then(|r| find(r, path.as_ref(), |e: &HeaderEntries| !e.is_empty()));
-        let host_client = ce.get(peer).and_then(|r| find(r, path.as_ref(), |e: &HeaderEntries| !e.is_empty()));
+        let mut c_refs: [&HeaderEntries; 4] = [&EMPTY_HEADERS; 4];
+        let mut c_len = 0;
 
-        let global_server = se.get("GLOBAL_SERVER_HEADERS").and_then(|r| find(r, path.as_ref(), |e: &HeaderEntries| !e.is_empty()));
-        let host_server = se.get(peer).and_then(|r| find(r, path.as_ref(), |e: &HeaderEntries| !e.is_empty()));
+        if let Some(r) = ce.get("GLOBAL_CLIENT_HEADERS") {
+            if let Some(e) = find(r, p, |e: &HeaderEntries| !e.is_empty()) {
+                c_refs[c_len] = e;
+                c_len += 1;
+            }
+        }
+        if let Some(r) = ce.get(peer) {
+            if let Some(e) = ext.and_then(|ext_key| find(r, ext_key, |e: &HeaderEntries| !e.is_empty())) {
+                c_refs[c_len] = e;
+                c_len += 1;
+            }
+            if let Some(e) = find(r, p, |e: &HeaderEntries| !e.is_empty()) {
+                c_refs[c_len] = e;
+                c_len += 1;
+            }
+        }
 
-        let client = match (global_client, host_client) {
-            (None, None) => None,
-            (Some(g), None) => Some(g.clone()),
-            (None, Some(h)) => Some(h.clone()),
-            (Some(g), Some(h)) => Some(g.iter().chain(h.iter()).cloned().collect()),
-        };
+        let mut s_refs: [&HeaderEntries; 4] = [&EMPTY_HEADERS; 4];
+        let mut s_len = 0;
 
-        let server = match (global_server, host_server) {
-            (None, None) => None,
-            (Some(g), None) => Some(g.clone()),
-            (None, Some(h)) => Some(h.clone()),
-            (Some(g), Some(h)) => Some(g.iter().chain(h.iter()).cloned().collect()),
-        };
+        if let Some(r) = se.get("GLOBAL_SERVER_HEADERS") {
+            if let Some(e) = find(r, p, |e: &HeaderEntries| !e.is_empty()) {
+                s_refs[s_len] = e;
+                s_len += 1;
+            }
+        }
+        if let Some(r) = se.get(peer) {
+            if let Some(e) = ext.and_then(|ext_key| find(r, ext_key, |e: &HeaderEntries| !e.is_empty())) {
+                s_refs[s_len] = e;
+                s_len += 1;
+            }
+            if let Some(e) = find(r, p, |e: &HeaderEntries| !e.is_empty()) {
+                s_refs[s_len] = e;
+                s_len += 1;
+            }
+        }
 
-        if client.is_none() && server.is_none() {
+        let client_headers = combine_headers(&c_refs[..c_len]);
+        let server_headers = combine_headers(&s_refs[..s_len]);
+
+        if client_headers.is_none() && server_headers.is_none() {
             return None;
         }
-        Some(GetHostsReturHeaders {
-            client_headers: client,
-            server_headers: server,
-        })
+        Some(GetHostsReturHeaders { client_headers, server_headers })
     }
+}
+
+fn extract_ext(path: &str) -> Option<&str> {
+    path.rsplit('/')
+        .next()
+        .and_then(|file| file.rsplit_once('.'))
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty())
+}
+
+fn combine_headers<'a>(slices: &[&'a HeaderEntries]) -> Option<HeaderEntries> {
+    let total: usize = slices.iter().map(|s| s.len()).sum();
+    if total == 0 {
+        return None;
+    }
+    if slices.len() == 1 {
+        return Some(slices[0].clone());
+    }
+    let mut out = Vec::with_capacity(total);
+    for s in slices {
+        out.extend(s.iter().cloned());
+    }
+    Some(out)
 }
