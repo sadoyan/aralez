@@ -36,6 +36,7 @@ impl GetHost for LB {
         let idx = index.fetch_add(1, Ordering::Relaxed) % servers.len();
         Some(servers[idx].clone())
     }
+
     fn get_host(&self, peer: &str, path: &str, backend_id: Option<&str>) -> Option<Arc<InnerMap>> {
         let guard = UPSTREAMS.load();
         let router = guard.get(peer)?;
