@@ -22,8 +22,10 @@ use signal_hook::{
     iterator::Signals,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
+use std::time::Instant;
 use std::{fs, thread};
 
 pub fn run() {
@@ -36,7 +38,7 @@ pub fn run() {
     let cache_enabled = maincfg.cache.is_some();
 
     let mut server = Server::new(parameters).die("Failed to start the server:");
-    server.bootstrap();
+    // server.bootstrap();
 
     let ff_config: Arc<ArcSwap<UpstreamsMap>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
     let im_config: Arc<ArcSwap<UpstreamsIdMap>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
@@ -130,15 +132,21 @@ pub fn run() {
     info!("Running HTTP listener on :{}", bind_address_http);
     if let Some(tc) = tcp_options {
         proxy.add_tcp_with_settings(&bind_address_http, tc);
+        // proxy.add_tcp_with_settings("[::]:8080", tc);
     } else {
         proxy.add_tcp(&bind_address_http)
     }
 
     server.add_service(proxy);
     server.add_service(bg_srvc);
-    thread::spawn(move || server.run_forever());
+    server.bootstrap();
 
-    if let (Some(user), Some(group)) = (cfg.rungroup.clone(), cfg.runuser.clone()) {
+    // thread::spawn(move || server.run_forever());
+    let server_handle = thread::spawn(move || {
+        server.run_forever();
+    });
+
+    if let (Some(user), Some(group)) = (cfg.runuser.clone(), cfg.rungroup.clone()) {
         drop_priv(user, group, cfg.proxy_address_http.clone(), cfg.proxy_address_tls.clone());
     }
     let _ = sd_notify::notify(&[NotifyState::Ready]);
@@ -147,23 +155,27 @@ pub fn run() {
     if let Err(e) = write_pid_file(pf.as_str()) {
         panic!("Failed to write PID file: {} : {}", pf, e);
     }
+    let done = Arc::new(AtomicBool::new(false));
+    let done_watcher = Arc::clone(&done);
+    let joiner = thread::spawn(move || {
+        let _ = server_handle.join();
+        done_watcher.store(true, Ordering::Release);
+    });
 
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGQUIT]).die("Failed to create signals");
     if let Some(sig) = signals.forever().next() {
-        match sig {
-            SIGINT => {
-                info!("SIGINT received! Exiting...");
-                thread::sleep(Duration::from_secs(5))
-            }
-            SIGTERM => {
-                info!("SIGTERM received! Exiting...");
-                thread::sleep(Duration::from_secs(5))
-            }
-            SIGQUIT => {
-                thread::sleep(Duration::from_secs(300));
-                info!("SIGQUIT received! Exiting...")
-            }
+        let max_wait = match sig {
+            SIGINT | SIGTERM => Duration::from_secs(10),
+            SIGQUIT => Duration::from_secs(300),
             _ => unreachable!(),
+        };
+
+        let deadline = Instant::now() + max_wait;
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
         }
     }
+
+    let _ = joiner;
+    let _ = fs::remove_file(&pf);
 }
