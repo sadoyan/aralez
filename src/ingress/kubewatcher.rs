@@ -2,6 +2,7 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use hyper::Uri;
 use k8s_openapi::api::core::v1::{Node, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::Ingress;
 use kube::api::{Patch, PatchParams};
 use kube::{
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[derive(Debug, Clone)]
 pub struct AralezRouteUpdate {
     pub host: String,
     pub path: String,
@@ -26,6 +28,11 @@ pub struct AralezRouteUpdate {
     pub x4xx_limit: Option<u32>,
     pub client_headers: Option<Vec<String>>,
     pub server_headers: Option<Vec<String>>,
+}
+
+pub enum KubeWatchEvent {
+    RouteUpdate(AralezRouteUpdate),
+    EndpointsChanged { namespace: String, service_name: String },
 }
 
 #[derive(Debug, Clone)]
@@ -43,10 +50,15 @@ lazy_static::lazy_static! {
 pub async fn start_ingress_watcher_with_config(
     api_server: &str,
     token: &str,
-    tx: mpsc::Sender<AralezRouteUpdate>,
+    tx: mpsc::Sender<KubeWatchEvent>,
     target_class: &'static str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = create_custom_k8s_client(api_server, token, true).await?;
+    let _ = tokio::join!(watch_ingress(client.clone(), tx.clone(), target_class), watch_endpointslices(client, tx));
+    Ok(())
+}
+
+async fn watch_ingress(client: Client, tx: mpsc::Sender<KubeWatchEvent>, target_class: &str) {
     let ingresses: Api<Ingress> = Api::all(client.clone());
 
     let watcher_config = watcher::Config::default().any_semantic();
@@ -72,10 +84,33 @@ pub async fn start_ingress_watcher_with_config(
             _ => {}
         }
     }
-    Ok(())
 }
 
-async fn process_ingress_change(client: &Client, ing: &Ingress, target_class: &str, is_deleted: bool, tx: &mpsc::Sender<AralezRouteUpdate>) {
+async fn watch_endpointslices(client: Client, tx: mpsc::Sender<KubeWatchEvent>) {
+    let endpoint_slices: Api<EndpointSlice> = Api::all(client);
+
+    let watcher_config = watcher::Config::default().any_semantic();
+    let mut stream = watcher::watcher(endpoint_slices, watcher_config).boxed();
+
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(Event::Apply(slice) | Event::Delete(slice)) => {
+                if let (Some(namespace), Some(service_name)) = (
+                    slice.metadata.namespace,
+                    slice.metadata.labels.as_ref().and_then(|l| l.get("kubernetes.io/service-name")).cloned(),
+                ) && let Err(e) = tx.send(KubeWatchEvent::EndpointsChanged { namespace, service_name }).await
+                {
+                    error!("Failed to send endpoint change event to channel: {:?}", e);
+                }
+            }
+            Ok(Event::InitDone) => info!("EndpointSlice watcher initial sync complete"),
+            Err(err) => error!("Kubernetes EndpointSlice watch error: {:?}", err),
+            _ => {}
+        }
+    }
+}
+
+async fn process_ingress_change(client: &Client, ing: &Ingress, target_class: &str, is_deleted: bool, tx: &mpsc::Sender<KubeWatchEvent>) {
     let spec = match &ing.spec {
         Some(s) => s,
         None => return,
@@ -113,10 +148,8 @@ async fn process_ingress_change(client: &Client, ing: &Ingress, target_class: &s
                 });
             }
         }
-    } else {
-        if let (Some(name), Some(ns)) = (ing.metadata.name.as_deref(), ing.metadata.namespace.as_deref()) {
-            PATCHED_INGRESSES.remove(&format!("{}/{}", ns, name));
-        }
+    } else if let (Some(name), Some(ns)) = (ing.metadata.name.as_deref(), ing.metadata.namespace.as_deref()) {
+        PATCHED_INGRESSES.remove(&format!("{}/{}", ns, name));
     }
 
     if let Some(rules) = &spec.rules {
@@ -140,7 +173,7 @@ async fn process_ingress_change(client: &Client, ing: &Ingress, target_class: &s
                             server_headers: annot.server_headers,
                             namespace: annot.namespace,
                         };
-                        if let Err(e) = tx.send(update).await {
+                        if let Err(e) = tx.send(KubeWatchEvent::RouteUpdate(update)).await {
                             error!("Failed to send route update to channel: {:?}", e);
                         }
                     }
