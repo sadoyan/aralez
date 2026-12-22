@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use crate::ingress::kuberconsul;
 use crate::ingress::kuberconsul::{ServiceDiscovery, list_to_upstreams};
-use crate::ingress::kubewatcher::{AralezRouteUpdate, start_ingress_watcher_with_config};
-use crate::utils::tools::{Die, compare_dashmaps, print_upstreams};
+use crate::ingress::kubewatcher::{AralezRouteUpdate, KubeWatchEvent, start_ingress_watcher_with_config};
+use crate::utils::tools::{Die, clone_upstreams, compare_dashmaps, print_upstreams};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::ring::default_provider;
 use tokio::sync::mpsc::Sender;
@@ -75,7 +75,7 @@ impl ServiceDiscovery for KubernetesDiscovery {
                 default_provider().install_default().die("Failed to install rustls crypto provider");
             }
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<AralezRouteUpdate>(100);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<KubeWatchEvent>(100);
             let srv = server.clone();
             let tok = token.clone();
             let _watcher_handle = tokio::spawn(async move {
@@ -83,101 +83,123 @@ impl ServiceDiscovery for KubernetesDiscovery {
                     error!("Fatal watcher error: {:?}", e);
                 }
             });
-            let mut upstreams = FxHashMap::default();
-            for (host_key, inner_map) in &config.upstreams {
-                let mut cloned_inner = FxHashMap::default();
-                for (path_key, (servers, atomic_val)) in inner_map {
-                    let current_val = atomic_val.load(std::sync::atomic::Ordering::Relaxed);
-                    cloned_inner.insert(path_key.clone(), (servers.clone(), std::sync::atomic::AtomicUsize::new(current_val)));
-                }
-                upstreams.insert(host_key.clone(), cloned_inner);
-            }
+            let mut upstreams = clone_upstreams(&config.upstreams);
             let mut local_client_headers = config.client_headers.clone();
             let mut local_server_headers = config.server_headers.clone();
+            let mut routes_by_service: FxHashMap<(String, String), FxHashMap<(String, String), AralezRouteUpdate>> = FxHashMap::default();
+            let mut last_upstreams = clone_upstreams(&config.upstreams);
+            let mut last_client_headers = config.client_headers.clone();
+            let mut last_server_headers = config.server_headers.clone();
 
-            while let Some(update) = rx.recv().await {
-                let host_key: Arc<str> = Arc::from(update.host.as_str());
+            while let Some(event) = rx.recv().await {
+                match event {
+                    KubeWatchEvent::RouteUpdate(update) => {
+                        let host_key: Arc<str> = Arc::from(update.host.as_str());
+                        let svc_key = (update.namespace.clone(), update.service_name.clone());
+                        let route_key = (update.host.clone(), update.path.clone());
 
-                if update.is_deleted {
-                    upstreams.remove(&host_key);
-                    local_client_headers.remove(&host_key);
-                    local_server_headers.remove(&host_key);
-                } else {
-                    let service = GlobalServiceMapping {
-                        upstream: update.service_name.clone(),
-                        hostname: update.host.clone(),
-                        path: Some(update.path.clone()),
-                        to_https: None,
-                        redirect_to: None,
-                        authorization: None,
-                        rate_limit: update.rate_limit,
-                        x4xx_limit: update.x4xx_limit,
-                        client_headers: None,
-                        server_headers: None,
-                    };
+                        if update.is_deleted {
+                            if let Some(routes) = routes_by_service.get_mut(&svc_key) {
+                                routes.remove(&route_key);
+                                if routes.is_empty() {
+                                    routes_by_service.remove(&svc_key);
+                                }
+                            }
+                            upstreams.remove(&host_key);
+                            local_client_headers.remove(&host_key);
+                            local_server_headers.remove(&host_key);
+                        } else {
+                            let service = route_to_service_mapping(&update);
 
-                    let mut chl: Option<Vec<String>> = None;
-                    let mut shl: Option<Vec<String>> = None;
+                            let mut client_headers_list = Vec::new();
+                            build_headers(&update.client_headers, config.as_ref(), &mut client_headers_list);
+                            if !client_headers_list.is_empty() {
+                                let path_key = service.path.as_deref().unwrap_or("/");
+                                local_client_headers.entry(host_key.clone()).or_default().insert(Arc::from(path_key), client_headers_list);
+                            }
 
-                    if let Some(hdr) = service.client_headers.as_ref() {
-                        chl.get_or_insert_with(Vec::new).extend(hdr.iter().cloned());
+                            let mut server_headers_list = Vec::new();
+                            build_headers(&update.server_headers, config.as_ref(), &mut server_headers_list);
+                            if !server_headers_list.is_empty() {
+                                let path_key = service.path.as_deref().unwrap_or("/");
+                                local_server_headers.entry(host_key.clone()).or_default().insert(Arc::from(path_key), server_headers_list);
+                            }
+
+                            refresh_route_endpoints(&server, &token, &update.namespace, &service, &mut upstreams).await;
+                            routes_by_service.entry(svc_key).or_default().insert(route_key, update);
+                        }
                     }
-                    if let Some(hdr) = service.server_headers.as_ref() {
-                        shl.get_or_insert_with(Vec::new).extend(hdr.iter().cloned());
+                    KubeWatchEvent::EndpointsChanged { namespace, service_name } => {
+                        let Some(routes) = routes_by_service.get(&(namespace.clone(), service_name)) else {
+                            continue;
+                        };
+                        for route in routes.values() {
+                            let service = route_to_service_mapping(route);
+                            refresh_route_endpoints(&server, &token, &namespace, &service, &mut upstreams).await;
+                        }
                     }
-
-                    if let Some(ch) = update.client_headers {
-                        chl.get_or_insert_with(Vec::new).extend(ch);
-                    }
-                    if let Some(hdr) = update.server_headers.as_ref() {
-                        shl.get_or_insert_with(Vec::new).extend(hdr.iter().cloned());
-                    }
-
-                    let mut client_headers_list = Vec::new();
-                    build_headers(&chl, config.as_ref(), &mut client_headers_list);
-                    if !client_headers_list.is_empty() {
-                        let path_key = service.path.as_deref().unwrap_or("/");
-                        local_client_headers
-                            .entry(host_key.clone())
-                            .or_insert_with(FxHashMap::default)
-                            .insert(Arc::from(path_key), client_headers_list);
-                    }
-
-                    let mut server_headers_list = Vec::new();
-                    build_headers(&shl, config.as_ref(), &mut server_headers_list);
-                    if !server_headers_list.is_empty() {
-                        let path_key = service.path.as_deref().unwrap_or("/");
-                        local_server_headers
-                            .entry(host_key.clone())
-                            .or_insert_with(FxHashMap::default)
-                            .insert(Arc::from(path_key), server_headers_list);
-                    }
-
-                    let url = format!(
-                        "https://{}/apis/discovery.k8s.io/v1/namespaces/{}/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3D{}",
-                        server, update.namespace, update.service_name
-                    );
-
-                    let list = httpclient::for_kuber(&url, &token, &service).await;
-
-                    if list.is_none() {
-                        error!("Endpoint URL: {} returned empty/invalid response", url);
-                    }
-
-                    list_to_upstreams(list, &mut upstreams, &service);
                 }
 
-                // 2. Pass current scratch state into clone_compare to check differences and produce new snapshot
-                if let Some(lt) = clone_compare_with_headers(&upstreams, &local_client_headers, &local_server_headers, &config).await {
-                    let _ = toreturn.send(lt).await;
+                if !compare_dashmaps(&upstreams, &last_upstreams) || local_client_headers != last_client_headers || local_server_headers != last_server_headers {
+                    let tosend = Configuration {
+                        upstreams: clone_upstreams(&upstreams),
+                        client_headers: local_client_headers.clone(),
+                        server_headers: local_server_headers.clone(),
+                        consul: config.consul.clone(),
+                        kubernetes: config.kubernetes.clone(),
+                        typecfg: config.typecfg.clone(),
+                        extraparams: config.extraparams.clone(),
+                    };
+                    print_upstreams(&tosend.upstreams, &tosend.extraparams);
+                    let _ = toreturn.send(tosend).await;
+
+                    last_upstreams = clone_upstreams(&upstreams);
+                    last_client_headers = local_client_headers.clone();
+                    last_server_headers = local_server_headers.clone();
                 }
             }
         }
     }
 }
 
+fn route_to_service_mapping(update: &AralezRouteUpdate) -> GlobalServiceMapping {
+    GlobalServiceMapping {
+        upstream: update.service_name.clone(),
+        hostname: update.host.clone(),
+        path: Some(update.path.clone()),
+        to_https: None,
+        redirect_to: None,
+        authorization: None,
+        rate_limit: update.rate_limit,
+        x4xx_limit: update.x4xx_limit,
+        client_headers: None,
+        server_headers: None,
+    }
+}
+
+async fn refresh_route_endpoints(server: &str, token: &str, namespace: &str, service: &GlobalServiceMapping, upstreams: &mut UpstreamsMap) {
+    let url = format!(
+        "https://{}/apis/discovery.k8s.io/v1/namespaces/{}/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3D{}",
+        server, namespace, service.upstream
+    );
+    let list = httpclient::for_kuber(&url, token, service).await;
+
+    if list.is_some() {
+        list_to_upstreams(list, upstreams, service);
+    } else {
+        error!("Endpoint URL: {} returned empty/invalid response", url);
+        let path_key = service.path.as_deref().unwrap_or("/");
+        if let Some(paths) = upstreams.get_mut(service.hostname.as_str()) {
+            paths.remove(path_key);
+            if paths.is_empty() {
+                upstreams.remove(service.hostname.as_str());
+            }
+        }
+    }
+}
+
 pub async fn clone_compare_with_headers(new_upstreams: &UpstreamsMap, new_client_headers: &Headers, new_server_headers: &Headers, config: &Configuration) -> Option<Configuration> {
-    if !compare_dashmaps(&new_upstreams, &config.upstreams) || new_client_headers != &config.client_headers || new_server_headers != &config.server_headers {
+    if !compare_dashmaps(new_upstreams, &config.upstreams) || new_client_headers != &config.client_headers || new_server_headers != &config.server_headers {
         let mut cloned_upstreams = FxHashMap::default();
         for (host_key, inner_map) in new_upstreams {
             let mut cloned_inner = FxHashMap::default();
