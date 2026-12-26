@@ -1,3 +1,4 @@
+use crate::auth::AuthOutcome;
 use crate::auth::types::AuthValidator;
 use crate::utils::tools::split_host_port;
 use axum::http::StatusCode;
@@ -11,7 +12,7 @@ static AUTH_CONNECTOR: LazyLock<Connector> = LazyLock::new(|| Connector::new(Non
 pub struct ForwardAuth<'a>(pub(crate) &'a str);
 #[async_trait::async_trait]
 impl AuthValidator for ForwardAuth<'_> {
-    async fn validate(&self, session: &mut Session) -> bool {
+    async fn validate(&self, session: &mut Session) -> AuthOutcome {
         let method = match session.req_header().method.as_str() {
             "HEAD" => "HEAD",
             _ => "GET",
@@ -24,7 +25,7 @@ impl AuthValidator for ForwardAuth<'_> {
         } else if let Some(p) = auth_url.strip_prefix("https://") {
             (p, true)
         } else {
-            return false;
+            return AuthOutcome::Denied;
         };
 
         let (addr, uri) = if let Some(pos) = plain.find('/') {
@@ -35,7 +36,7 @@ impl AuthValidator for ForwardAuth<'_> {
 
         let hp = match split_host_port(addr, tls) {
             Some(hp) => hp,
-            None => return false,
+            None => return AuthOutcome::Denied,
         };
 
         let peer = HttpPeer::new((hp.0, hp.1), tls, hp.0.to_string());
@@ -44,7 +45,7 @@ impl AuthValidator for ForwardAuth<'_> {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("ForwardAuth: connect failed: {}", e);
-                return false;
+                return AuthOutcome::Denied;
             }
         };
 
@@ -52,13 +53,12 @@ impl AuthValidator for ForwardAuth<'_> {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("ForwardAuth: failed to build request: {}", e);
-                return false;
+                return AuthOutcome::Denied;
             }
         };
 
         // auth_req.headers = session.req_header().headers.clone();
         auth_req.insert_header("Host", addr).ok();
-        auth_req.insert_header("X-Forwarded-Uri", uri).ok();
         auth_req.insert_header("X-Forwarded-Method", session.req_header().method.as_str()).ok();
         if let Some(auth) = session.req_header().headers.get("authorization") {
             auth_req.insert_header("Authorization", auth.clone()).ok();
@@ -74,16 +74,19 @@ impl AuthValidator for ForwardAuth<'_> {
             auth_req.insert_header("X-Forwarded-Proto", "http").ok();
         }
 
+        let orig_uri = session.req_header().uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+        auth_req.insert_header("X-Forwarded-Uri", orig_uri).ok();
+
         if let Err(e) = http_session.write_request_header(Box::new(auth_req)).await {
             log::warn!("ForwardAuth: write failed: {}", e);
-            return false;
+            return AuthOutcome::Denied;
         }
 
         let status = match http_session.read_response_header().await {
             Ok(_) => http_session.response_header().map(|r| r.status.as_u16()).unwrap_or(500),
             Err(e) => {
                 log::warn!("ForwardAuth: read failed: {}", e);
-                return false;
+                return AuthOutcome::Denied;
             }
         };
 
@@ -110,22 +113,26 @@ impl AuthValidator for ForwardAuth<'_> {
             for (name, value) in auth_headers_to_forward {
                 session.req_header_mut().insert_header(name, value).ok();
             }
-            true
+            AuthOutcome::Allowed
         } else if status == 302 || status == 301 {
-            let resp = ResponseHeader::build(StatusCode::MOVED_PERMANENTLY, None);
-            match resp {
+            let code = if status == 302 { StatusCode::FOUND } else { StatusCode::MOVED_PERMANENTLY };
+            match ResponseHeader::build(code, None) {
                 Ok(mut r) => {
                     for (name, value) in auth_headers_to_forward {
                         r.insert_header(name, value).ok();
                     }
                     let _ = r.insert_header("Content-Length", "0");
-                    let _ = session.write_response_header(Box::new(r), true).await;
-                    true
+                    session.set_keepalive(None);
+
+                    if let Err(e) = session.write_response_header(Box::new(r), true).await {
+                        log::warn!("ForwardAuth: failed to write redirect response: {}", e);
+                    }
+                    AuthOutcome::Responded
                 }
-                Err(_) => return false,
+                Err(_) => AuthOutcome::Denied,
             }
         } else {
-            false
+            AuthOutcome::Denied
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::auth::AuthOutcome;
 use crate::auth::types::AuthValidator;
 use ahash::AHasher;
 use base64::Engine;
@@ -7,8 +8,8 @@ use log::error;
 use moka::Expiry;
 use moka::sync::Cache;
 use pingora_proxy::Session;
-use serde::{Deserialize, Serialize};
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
@@ -46,7 +47,7 @@ impl Expiry<u64, u64> for JwtExpiry {
 pub struct JwtAuth();
 #[async_trait::async_trait]
 impl AuthValidator for JwtAuth {
-    async fn validate(&self, session: &mut Session) -> bool {
+    async fn validate(&self, session: &mut Session) -> AuthOutcome {
         if let Some(jwtsecret) = JWT_TOKEN.clone() {
             if let Some(tok) = get_query_param(session, "araleztoken") {
                 return check_jwt(tok.as_str(), jwtsecret.as_ref());
@@ -61,7 +62,7 @@ impl AuthValidator for JwtAuth {
                 }
             }
         }
-        false
+        AuthOutcome::Denied
     }
 }
 
@@ -80,26 +81,26 @@ fn get_query_param(session: &mut Session, key: &str) -> Option<String> {
     params.get(key).and_then(|v| decode(v).ok()).map(|s| s.to_string())
 }
 
-pub fn check_jwt(token: &str, secret: &str) -> bool {
+pub fn check_jwt(token: &str, secret: &str) -> AuthOutcome {
     let key = hash_token(token, secret);
     let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     if let Some(exp) = JWT_CACHE.get(&key) {
         if exp < now {
-            return false;
+            return AuthOutcome::Denied;
         }
-        return true;
+        return AuthOutcome::Allowed;
     }
     match is_expired(token, now) {
-        Ok(true) => return false,
+        Ok(true) => return AuthOutcome::Denied,
         Ok(false) => {}
-        Err(_) => return false,
+        Err(_) => return AuthOutcome::Denied,
     }
 
     let decoding_key = match DecodingKey::from_secret(secret.as_ref()) {
         Ok(k) => k,
         Err(e) => {
             error!("Failed to create decoding key: {:?}", e);
-            return false;
+            return AuthOutcome::Denied;
         }
     };
 
@@ -108,12 +109,12 @@ pub fn check_jwt(token: &str, secret: &str) -> bool {
             let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
             if data.claims.exp > now {
                 JWT_CACHE.insert(key, data.claims.exp);
-                true
+                AuthOutcome::Allowed
             } else {
-                false
+                AuthOutcome::Denied
             }
         }
-        Err(_) => false,
+        Err(_) => AuthOutcome::Denied,
     }
 }
 

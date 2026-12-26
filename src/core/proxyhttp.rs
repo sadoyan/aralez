@@ -1,4 +1,4 @@
-use crate::auth::authenticate;
+use crate::auth::{AuthOutcome, authenticate};
 use crate::cache::types::GLOBAL_STORAGE;
 use crate::core::gethosts::{GetHost, GetHostsReturHeaders};
 use crate::logging::core::access_log;
@@ -151,9 +151,13 @@ impl ProxyHttp for LB {
                     None => return Ok(false),
                     Some(ref innermap) => {
                         if let Some(auth) = _ctx.extraparams.authentication.as_ref().or(innermap.authorization.as_ref()) {
-                            if !authenticate(auth, session).await {
-                                let _ = session.respond_error(401).await;
-                                return Ok(true);
+                            match authenticate(auth, session).await {
+                                AuthOutcome::Allowed => {}
+                                AuthOutcome::Responded => return Ok(true),
+                                AuthOutcome::Denied => {
+                                    let _ = session.respond_error(401).await;
+                                    return Ok(true);
+                                }
                             }
                         }
                         let rate = if innermap.rate_limit > 0 { innermap.rate_limit } else { _ctx.extraparams.rate_limit };
