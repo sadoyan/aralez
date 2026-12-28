@@ -4,6 +4,7 @@ use crate::core::gethosts::{GetHost, GetHostsReturHeaders};
 use crate::logging::core::access_log;
 use crate::utils::lazylock::{CACHE_LOCK, CACHE_TTL, EVICTION, LOCALHOST, RATE_LIMITER, REQUESTS_4XX, REVERSE_STORE, UPSTREAMS};
 use crate::utils::metrics::*;
+use crate::utils::normalize::normalize_path;
 use crate::utils::types::{AppConfig, Extraparams, Headers, InnerMap, UpstreamsIdMap, UpstreamsMap};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -18,6 +19,7 @@ use pingora_core::listeners::ALPN;
 use pingora_core::prelude::HttpPeer;
 use pingora_proxy::{ProxyHttp, Session};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -44,6 +46,7 @@ pub struct Context {
     upstream_peer: Option<Arc<InnerMap>>,
     extraparams: arc_swap::Guard<Arc<Extraparams>>,
     client_headers: Option<Vec<(String, Arc<str>)>>,
+    normal_url: Option<Box<str>>,
     x4xx_limit: u32,
 }
 
@@ -61,13 +64,15 @@ impl ProxyHttp for LB {
             upstream_peer: None,
             extraparams: self.extraparams.load(),
             client_headers: None,
+            normal_url: None,
             x4xx_limit: 0,
         }
     }
 
     fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
         let host = ctx.hostname.as_deref().unwrap_or("default");
-        let path = session.req_header().uri.path_and_query().map_or("/", |pq| pq.as_str());
+        let path = ctx.normal_url.as_deref().unwrap_or_else(|| session.req_header().uri.path());
+        // let path = path.map_or("/", |pq| pq.as_str());
         let primary_key = KEY_BUF.with(|buf| {
             let mut b = buf.borrow_mut();
             b.clear();
@@ -146,7 +151,21 @@ impl ProxyHttp for LB {
         match _ctx.hostname.as_ref() {
             None => return Ok(false),
             Some(host) => {
-                let optioninnermap = self.get_host(host, session.req_header().uri.path(), backend_id);
+                let norm_str: &str = match normalize_path(session.req_header().uri.path()) {
+                    Ok(Cow::Borrowed(s)) => s,
+                    Ok(Cow::Owned(s)) => {
+                        _ctx.normal_url = Some(s.into_boxed_str());
+                        _ctx.normal_url.as_deref().unwrap_or("/")
+                    }
+                    Err(_) => {
+                        let header = ResponseHeader::build(StatusCode::BAD_REQUEST, None)?;
+                        session.set_keepalive(None);
+                        session.write_response_header(Box::new(header), true).await?;
+                        return Ok(true);
+                    }
+                };
+
+                let optioninnermap = self.get_host(host, norm_str, backend_id);
                 match optioninnermap {
                     None => return Ok(false),
                     Some(ref innermap) => {
@@ -188,14 +207,14 @@ impl ProxyHttp for LB {
                         }
 
                         if let Some(redirect_to) = &innermap.redirect_to {
-                            let uri = session.req_header().uri.path();
-                            let capacity = redirect_to.len() + uri.len();
-                            let mut s = String::with_capacity(capacity);
+                            let uri = _ctx.normal_url.as_deref().unwrap_or_else(|| session.req_header().uri.path());
+                            let mut s = String::with_capacity(redirect_to.len() + uri.len());
                             s.push_str(redirect_to);
                             s.push_str(uri);
                             let mut resp = ResponseHeader::build(StatusCode::MOVED_PERMANENTLY, None)?;
                             resp.insert_header("Location", s)?;
                             resp.insert_header("Content-Length", "0")?;
+                            session.set_keepalive(None);
                             session.write_response_header(Box::new(resp), true).await?;
                             return Ok(true);
                         }
@@ -205,7 +224,7 @@ impl ProxyHttp for LB {
                                 if stream.get_ssl().is_none() {
                                     if let Some(host) = _ctx.hostname.as_ref() {
                                         let port = self.config.proxy_port_tls.as_deref().unwrap_or("443");
-                                        let uri = session.req_header().uri.path();
+                                        let uri = _ctx.normal_url.as_deref().unwrap_or_else(|| session.req_header().uri.path());
                                         let capacity = host.len() + uri.len() + 8;
                                         let mut s = String::with_capacity(capacity);
                                         s.push_str("https://");
@@ -302,7 +321,7 @@ impl ProxyHttp for LB {
         }
 
         let hostname = ctx.hostname.as_deref().unwrap_or("localhost");
-        let path = session.req_header().uri.path();
+        let path = ctx.normal_url.as_deref().unwrap_or_else(|| session.req_header().uri.path());
         let GetHostsReturHeaders { server_headers, client_headers } = match self.get_header(hostname, path) {
             Some(h) => h,
             None => return Ok(()),

@@ -1,5 +1,5 @@
 use crate::core::proxyhttp::LB;
-use crate::utils::buildroutes::{collapse_slashes, find};
+use crate::utils::buildroutes::find;
 use crate::utils::lazylock::{CLIENT_HEADERS, SERVER_HEADERS, UPSTREAMS};
 use crate::utils::types::{HeaderEntries, InnerMap, Pool};
 use std::sync::Arc;
@@ -54,8 +54,15 @@ impl GetHost for LB {
             }
         }
 
-        let norm_path = collapse_slashes(path);
-        let mut cur: Option<&Arc<Pool>> = Some(router.at(norm_path.as_ref()).ok()?.value);
+        // let norm_path = collapse_slashes(path);
+        // let norm = normalize_path(path);
+        // match norm {
+        //     Ok(a) => {
+        //         println!("   ===> {a}")
+        //     }
+        //     Err(_) => return None,
+        // }
+        let mut cur: Option<&Arc<Pool>> = Some(router.at(path).ok()?.value);
         while let Some(pool) = cur {
             if let Some(b) = self.pick_backend(&pool.servers, &pool.index, backend_id) {
                 return Some(b);
@@ -68,15 +75,15 @@ impl GetHost for LB {
     fn get_header(&self, peer: &str, path: &str) -> Option<GetHostsReturHeaders> {
         let ce = CLIENT_HEADERS.load();
         let se = SERVER_HEADERS.load();
-        let norm = collapse_slashes(path);
-        let p = norm.as_ref();
-        let ext = extract_ext(p);
+        // let norm = collapse_slashes(path);
+        // let p = norm.as_ref();
+        let ext = extract_ext(path);
 
         let mut c_refs: [&HeaderEntries; 4] = [&EMPTY_HEADERS; 4];
         let mut c_len = 0;
 
         if let Some(r) = ce.get("GLOBAL_CLIENT_HEADERS") {
-            if let Some(e) = find(r, p, |e: &HeaderEntries| !e.is_empty()) {
+            if let Some(e) = find(r, path, |e: &HeaderEntries| !e.is_empty()) {
                 c_refs[c_len] = e;
                 c_len += 1;
             }
@@ -86,7 +93,7 @@ impl GetHost for LB {
                 c_refs[c_len] = e;
                 c_len += 1;
             }
-            if let Some(e) = find(r, p, |e: &HeaderEntries| !e.is_empty()) {
+            if let Some(e) = find(r, path, |e: &HeaderEntries| !e.is_empty()) {
                 c_refs[c_len] = e;
                 c_len += 1;
             }
@@ -96,7 +103,7 @@ impl GetHost for LB {
         let mut s_len = 0;
 
         if let Some(r) = se.get("GLOBAL_SERVER_HEADERS") {
-            if let Some(e) = find(r, p, |e: &HeaderEntries| !e.is_empty()) {
+            if let Some(e) = find(r, path, |e: &HeaderEntries| !e.is_empty()) {
                 s_refs[s_len] = e;
                 s_len += 1;
             }
@@ -106,7 +113,7 @@ impl GetHost for LB {
                 s_refs[s_len] = e;
                 s_len += 1;
             }
-            if let Some(e) = find(r, p, |e: &HeaderEntries| !e.is_empty()) {
+            if let Some(e) = find(r, path, |e: &HeaderEntries| !e.is_empty()) {
                 s_refs[s_len] = e;
                 s_len += 1;
             }

@@ -8,6 +8,7 @@ pub mod buildroutes;
 pub mod deser;
 pub mod lazylock;
 pub mod metrics;
+pub mod normalize;
 pub mod parceyaml;
 pub mod state;
 pub mod tools;
