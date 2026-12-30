@@ -74,6 +74,7 @@ fn to_pattern(s: &str) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub fn collapse_slashes(path: &str) -> Cow<'_, str> {
     let Some(first) = path.find("//") else {
         return Cow::Borrowed(path);

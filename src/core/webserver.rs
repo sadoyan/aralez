@@ -1,7 +1,6 @@
 use crate::auth::jwt::Claims;
 use crate::ingress::APIUpstreamProvider;
 use crate::tls::acme::http01::{acme_create, acme_order, http01_challenge};
-use crate::utils::buildroutes::collapse_slashes;
 use crate::utils::lazylock::{NODE_STATUS, UPSTREAMS};
 use crate::utils::metrics::{MEMORY_USAGE, OPEN_FILES, get_memory_usage, get_open_files};
 use crate::utils::tools::Die;
@@ -295,8 +294,11 @@ fn liveness_json_from_router(configured: &UpstreamsMap) -> serde_json::Value {
         let mut paths_json = serde_json::Map::new();
 
         for (path_key, (configured_backends, _)) in configured_paths.iter() {
-            let norm = collapse_slashes(path_key.as_ref());
-            let Ok(matched) = host_router.at(norm.as_ref()) else {
+            // let norm = collapse_slashes(path_key.as_ref());
+            // let normal = normalize_path(path_key.as_ref());
+            // println!("{} = {} = {:?}", path_key, norm, normal);
+
+            let Ok(matched) = host_router.at(path_key.as_ref()) else {
                 continue;
             };
 
@@ -339,8 +341,8 @@ fn all_json_from_router(configured: &UpstreamsMap) -> serde_json::Result<String>
         let mut inner_map = FxHashMap::default();
 
         for (path_key, _) in configured_paths.iter() {
-            let norm = collapse_slashes(path_key.as_ref());
-            if let Ok(matched) = host_router.at(norm.as_ref()) {
+            // let norm = collapse_slashes(path_key.as_ref());
+            if let Ok(matched) = host_router.at(path_key.as_ref()) {
                 let pool = matched.value.as_ref();
                 inner_map.insert(
                     path_key.to_string(),

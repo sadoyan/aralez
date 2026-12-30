@@ -4,7 +4,7 @@ use crate::tls::load;
 use crate::tls::load::CertificateConfig;
 use crate::utils::folder_watch;
 use crate::utils::tools::*;
-use crate::utils::types::{Extraparams, Headers, UpstreamsIdMap, UpstreamsMap};
+use crate::utils::types::{Headers, UpstreamsIdMap, UpstreamsMap};
 use arc_swap::ArcSwap;
 use log::info;
 use pingora::tls::ssl::{SslAlert, SslRef};
@@ -22,7 +22,7 @@ use signal_hook::{
     iterator::Signals,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use std::time::Instant;
@@ -38,22 +38,11 @@ pub fn run() {
     let cache_enabled = maincfg.cache.is_some();
 
     let mut server = Server::new(parameters).die("Failed to start the server:");
-    // server.bootstrap();
 
     let ff_config: Arc<ArcSwap<UpstreamsMap>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
     let im_config: Arc<ArcSwap<UpstreamsIdMap>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
     let ch_config: Arc<ArcSwap<Headers>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
     let sh_config: Arc<ArcSwap<Headers>> = Arc::new(ArcSwap::new(Arc::new(FxHashMap::default())));
-
-    let ec_config = Arc::new(ArcSwap::from_pointee(Extraparams {
-        to_https: false,
-        ssl_verify: false,
-        sticky_sessions: 0,
-        authentication: None,
-        rate_limit: 0,
-        x4xx_limit: 0,
-    }));
-
     let cfg = Arc::new(maincfg);
 
     let lb = LB {
@@ -62,11 +51,10 @@ pub fn run() {
         config: cfg.clone(),
         client_headers: ch_config,
         server_headers: sh_config,
-        extraparams: ec_config,
+        sticky_sessions: Arc::new(AtomicU64::new(0)),
         cache_enabled,
         master_server,
     };
-
     let grade = cfg.proxy_tls_grade.clone().unwrap_or("medium".to_string());
     info!("TLS grade set to: [ {} ]", grade);
 
@@ -132,7 +120,6 @@ pub fn run() {
     info!("Running HTTP listener on :{}", bind_address_http);
     if let Some(tc) = tcp_options {
         proxy.add_tcp_with_settings(&bind_address_http, tc);
-        // proxy.add_tcp_with_settings("[::]:8080", tc);
     } else {
         proxy.add_tcp(&bind_address_http)
     }
@@ -141,7 +128,6 @@ pub fn run() {
     server.add_service(bg_srvc);
     server.bootstrap();
 
-    // thread::spawn(move || server.run_forever());
     let server_handle = thread::spawn(move || {
         server.run_forever();
     });

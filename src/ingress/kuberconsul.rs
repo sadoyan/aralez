@@ -57,7 +57,7 @@ pub async fn clone_compare(new_upstreams: &UpstreamsMap, config: &Configuration)
             typecfg: config.typecfg.clone(),
             extraparams: config.extraparams.clone(),
         };
-        print_upstreams(&tosend.upstreams, &tosend.extraparams);
+        print_upstreams(&tosend.upstreams);
         return Some(tosend);
     }
     None

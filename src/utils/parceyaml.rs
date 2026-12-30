@@ -3,7 +3,7 @@ use crate::utils::deser::{send_to_worker, serialize_config};
 use crate::utils::healthcheck;
 use crate::utils::lazylock::{DOMAINS, GLOBAL_PARAMS, IM_A_MASTER, MASTER_KEY, NODE_STATUS, REVERSE_STORE, WORKERS};
 use crate::utils::state::{is_first_run, mark_not_first_run};
-use crate::utils::tools::{Die, clone_dashmap_into, clone_upstreams};
+use crate::utils::tools::{Die, clone_dashmap_into, clone_upstreams, print_upstreams};
 use crate::utils::types::*;
 use log::{error, info, warn};
 use rustc_hash::FxHashMap;
@@ -220,11 +220,12 @@ async fn populate_file_upstreams(config: &mut Configuration, parsed: &Config) {
                 });
                 let redirect_link: Option<Arc<str>> = path_config.redirect_to.as_deref().map(Arc::from);
 
+                let rate_limit = path_config.rate_limit.or(Option::from(config.extraparams.rate_limit)).unwrap_or(0);
+                let x4xx_limit = path_config.x4xx_limit.or(Option::from(config.extraparams.x4xx_limit)).unwrap_or(0);
+                let to_https = path_config.to_https.or(Option::from(config.extraparams.to_https)).unwrap_or(false);
+                let authn = path_auth.clone().or(config.extraparams.authentication.clone());
                 let is_ssl = path_config.is_ssl.unwrap_or(false);
                 let is_http2 = path_config.is_http2.unwrap_or(false);
-                let to_https = path_config.to_https.unwrap_or(false);
-                let rate_limit = path_config.rate_limit.unwrap_or(0);
-                let x4xx_limit = path_config.x4xx_limit.unwrap_or(0);
                 let healthcheck = path_config.healthcheck.unwrap_or(true);
 
                 let mut server_list = Vec::with_capacity(path_config.servers.len());
@@ -241,7 +242,7 @@ async fn populate_file_upstreams(config: &mut Configuration, parsed: &Config) {
                                 x4xx_limit,
                                 healthcheck,
                                 redirect_to: redirect_link.clone(),
-                                authorization: path_auth.clone(),
+                                authorization: authn.clone(),
                             }));
                         }
                     }
@@ -279,6 +280,8 @@ async fn populate_file_upstreams(config: &mut Configuration, parsed: &Config) {
         }
         info!("Upstream Config:");
         REVERSE_STORE.clear();
+
+        print_upstreams(&config.upstreams);
 
         if let Some(true) = IM_A_MASTER.get() {
             if !is_first_run() {

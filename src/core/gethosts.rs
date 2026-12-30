@@ -53,15 +53,6 @@ impl GetHost for LB {
                 }
             }
         }
-
-        // let norm_path = collapse_slashes(path);
-        // let norm = normalize_path(path);
-        // match norm {
-        //     Ok(a) => {
-        //         println!("   ===> {a}")
-        //     }
-        //     Err(_) => return None,
-        // }
         let mut cur: Option<&Arc<Pool>> = Some(router.at(path).ok()?.value);
         while let Some(pool) = cur {
             if let Some(b) = self.pick_backend(&pool.servers, &pool.index, backend_id) {
@@ -75,8 +66,6 @@ impl GetHost for LB {
     fn get_header(&self, peer: &str, path: &str) -> Option<GetHostsReturHeaders> {
         let ce = CLIENT_HEADERS.load();
         let se = SERVER_HEADERS.load();
-        // let norm = collapse_slashes(path);
-        // let p = norm.as_ref();
         let ext = extract_ext(path);
 
         let mut c_refs: [&HeaderEntries; 4] = [&EMPTY_HEADERS; 4];

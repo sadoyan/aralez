@@ -3,11 +3,11 @@ use crate::core::proxyhttp::LB;
 use crate::ingress::{APIUpstreamProvider, ConsulProvider, Discovery, FromFileProvider, KubernetesProvider};
 use crate::logging::core::{init_access_log, init_access_logging, log_builder};
 use crate::tls::acme::order::refresh_order;
+use crate::utils::healthcheck;
 use crate::utils::metrics::calc_cache_metrics;
 use crate::utils::parceyaml::load_configuration;
-use crate::utils::tools::*;
-use crate::utils::types::{Configuration, UpstreamsMap};
-use crate::utils::*;
+use crate::utils::tools::{Die, clone_dashmap_into, clone_idmap_into, deep_clone_upstreams, merge_headers};
+use crate::utils::types::Configuration;
 use async_trait::async_trait;
 use log::{error, info};
 use pingora_core::server::ShutdownWatch;
@@ -116,14 +116,7 @@ impl BackgroundService for LB {
                         clone_idmap_into(&ss.upstreams, &mut new_ump_byid);
                         self.ump_full.store(Arc::new(new_ump_full));
                         self.ump_byid.store(Arc::new(new_ump_byid));
-                        let current = self.extraparams.load_full();
-                        let mut new = (*current).clone();
-                        new.to_https = ss.extraparams.to_https;
-                        new.sticky_sessions = ss.extraparams.sticky_sessions;
-                        new.authentication = ss.extraparams.authentication.clone();
-                        new.rate_limit = ss.extraparams.rate_limit;
-                        new.x4xx_limit = ss.extraparams.x4xx_limit;
-                        self.extraparams.store(Arc::new(new));
+                        self.sticky_sessions.store(ss.extraparams.sticky_sessions, Ordering::Release);
                         let mut new_client_headers = FxHashMap::default();
                         for (path_key, path_headers) in &ss.client_headers {
                             new_client_headers.insert(path_key.clone(), path_headers.clone());
@@ -152,19 +145,4 @@ impl BackgroundService for LB {
             }
         }
     }
-}
-
-fn deep_clone_upstreams(original: &UpstreamsMap) -> UpstreamsMap {
-    let mut new_map = FxHashMap::default();
-
-    for (domain, paths) in original {
-        let mut new_paths = FxHashMap::default();
-        for (path, (backends, atomic_counter)) in paths {
-            let current_val = atomic_counter.load(Ordering::Relaxed);
-            let new_atomic = std::sync::atomic::AtomicUsize::new(current_val);
-            new_paths.insert(path.clone(), (backends.clone(), new_atomic));
-        }
-        new_map.insert(domain.clone(), new_paths);
-    }
-    new_map
 }

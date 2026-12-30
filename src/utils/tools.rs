@@ -1,6 +1,6 @@
 use crate::tls::load;
 use crate::tls::load::CertificateConfig;
-use crate::utils::types::{Extraparams, InnerMapForJson, UpstreamSnapshotForJson, UpstreamsIdMap, UpstreamsMap};
+use crate::utils::types::{InnerMapForJson, UpstreamSnapshotForJson, UpstreamsIdMap, UpstreamsMap};
 use log::{error, info};
 use privdrop::PrivDrop;
 use rustc_hash::FxHashMap;
@@ -21,7 +21,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, process, thread, time};
 
-pub fn print_upstreams(upstreams: &UpstreamsMap, extraparams: &Extraparams) -> String {
+// pub fn print_upstreams(upstreams: &UpstreamsMap, extraparams: &Extraparams) {
+pub fn print_upstreams(upstreams: &UpstreamsMap) {
+    if let Ok(printit) = env::var("PRINT_IT") {
+        if printit != "YES" {
+            return;
+        }
+    }
+
     let mut out = String::new();
     for (host, paths) in upstreams.iter() {
         writeln!(out, "Hostname: {}", host).unwrap_or_default();
@@ -36,8 +43,8 @@ pub fn print_upstreams(upstreams: &UpstreamsMap, extraparams: &Extraparams) -> S
                     f.is_ssl,
                     f.is_http2,
                     f.to_https,
-                    if f.rate_limit > 0 { f.rate_limit } else { extraparams.rate_limit },
-                    if f.x4xx_limit > 0 { f.x4xx_limit } else { extraparams.x4xx_limit }
+                    if f.rate_limit > 0 { f.rate_limit } else { 0 },
+                    if f.x4xx_limit > 0 { f.x4xx_limit } else { 0 }
                 )
                 .unwrap_or_default();
             }
@@ -45,7 +52,6 @@ pub fn print_upstreams(upstreams: &UpstreamsMap, extraparams: &Extraparams) -> S
     }
     let out = out.trim_end();
     info!("\n{}", out);
-    out.to_string()
 }
 pub fn clone_upstreams(original: &UpstreamsMap) -> UpstreamsMap {
     original
@@ -124,6 +130,21 @@ pub fn clone_idmap_into(original: &UpstreamsMap, cloned: &mut UpstreamsIdMap) {
     info!("Upstreams are fully populated. Ready to server requests");
 }
 
+pub fn deep_clone_upstreams(original: &UpstreamsMap) -> UpstreamsMap {
+    let mut new_map = FxHashMap::default();
+
+    for (domain, paths) in original {
+        let mut new_paths = FxHashMap::default();
+        for (path, (backends, atomic_counter)) in paths {
+            let current_val = atomic_counter.load(Ordering::Relaxed);
+            let new_atomic = std::sync::atomic::AtomicUsize::new(current_val);
+            new_paths.insert(path.clone(), (backends.clone(), new_atomic));
+        }
+        new_map.insert(domain.clone(), new_paths);
+    }
+    new_map
+}
+
 pub fn listdir(dir: String) -> Vec<load::CertificateConfig> {
     let mut f = FxHashMap::default();
     let mut certificate_configs: Vec<load::CertificateConfig> = vec![];
@@ -144,13 +165,6 @@ pub fn listdir(dir: String) -> Vec<load::CertificateConfig> {
             certificate_configs.push(y);
         }
     }
-    // for (_, v) in f.iter() {
-    //     let y = CertificateConfig {
-    //         cert_path: v[0].clone(),
-    //         key_path: v[1].clone(),
-    //     };
-    //     certificate_configs.push(y);
-    // }
     certificate_configs
 }
 
@@ -333,11 +347,6 @@ pub fn get_hostname() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
 }
-
-// pub fn die(message: &str) -> ! {
-//     log::error!("{message}");
-//     process::exit(1);
-// }
 
 pub trait Die<T> {
     fn die(self, message: &str) -> T;

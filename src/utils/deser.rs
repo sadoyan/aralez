@@ -1,12 +1,12 @@
 use crate::utils::hcclient::{HttpClientRequest, httpclient};
 use crate::utils::lazylock::{GLOBAL_PARAMS, MASTER_KEY, WORKERS};
 use crate::utils::tools::Die;
-use crate::utils::types::{Consul, Extraparams, Headers, Kubernetes, UpstreamsMap};
+use crate::utils::types::{Consul, Headers, Kubernetes, UpstreamsMap};
 use bytes::Bytes;
 use log::{error, info, warn};
 use noyalib::to_string;
-use serde::{Deserialize, Serialize};
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -27,10 +27,6 @@ pub struct PathConfigDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization: Option<FxHashMap<String, String>>,
     pub servers: Vec<String>,
-    // #[serde(skip_serializing_if = "Option::is_none")]
-    // pub client_headers: Option<Vec<String>>,
-    // #[serde(skip_serializing_if = "Option::is_none")]
-    // pub server_headers: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,7 +37,7 @@ pub struct SendConfigDto {
     pub consul: Option<Consul>,
     pub kubernetes: Option<Kubernetes>,
     pub typecfg: String,
-    pub extraparams: Extraparams,
+    pub sticky_sessions: u64,
 }
 
 pub fn serialize_config(data: &UpstreamsMap) -> String {
@@ -91,7 +87,7 @@ pub fn serialize_config(data: &UpstreamsMap) -> String {
         consul: config.consul.clone(),
         kubernetes: config.kubernetes.clone(),
         typecfg: config.typecfg.clone(),
-        extraparams: config.extraparams.clone(),
+        sticky_sessions: config.extraparams.sticky_sessions,
     };
     to_yaml(&payload)
 }
@@ -112,7 +108,7 @@ struct YamlPath {
     to_https: bool,
     #[serde(skip_serializing_if = "is_false")]
     is_ssl: bool,
-    #[serde(skip_serializing_if = "is_true")] // healthcheck true is default
+    #[serde(skip_serializing_if = "is_true")]
     healthcheck: bool,
     #[serde(skip_serializing_if = "is_zero_isize")]
     rate_limit: isize,
@@ -184,12 +180,6 @@ pub fn to_yaml(config: &SendConfigDto) -> String {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-
-    let authorization = config.extraparams.authentication.as_ref().map(|auth| YamlAuth {
-        auth_type: auth.auth_type.to_string(),
-        data: auth.auth_cred.to_string(),
-    });
-
     let upstreams: FxHashMap<String, YamlUpstream> = config
         .upstreams
         .iter()
@@ -241,13 +231,13 @@ pub fn to_yaml(config: &SendConfigDto) -> String {
 
     let yaml_config = YamlConfig {
         provider: config.typecfg.clone(),
-        sticky_sessions: config.extraparams.sticky_sessions,
-        to_https: config.extraparams.to_https,
-        rate_limit: config.extraparams.rate_limit,
-        x4xx_limit: config.extraparams.x4xx_limit,
+        sticky_sessions: config.sticky_sessions,
+        to_https: false,
+        rate_limit: 0,
+        x4xx_limit: 0,
         server_headers,
         client_headers,
-        authorization,
+        authorization: None,
         upstreams,
     };
 

@@ -150,7 +150,7 @@ impl ServiceDiscovery for KubernetesDiscovery {
                         typecfg: config.typecfg.clone(),
                         extraparams: config.extraparams.clone(),
                     };
-                    print_upstreams(&tosend.upstreams, &tosend.extraparams);
+                    print_upstreams(&tosend.upstreams);
                     let _ = toreturn.send(tosend).await;
 
                     last_upstreams = clone_upstreams(&upstreams);
@@ -220,7 +220,7 @@ pub async fn clone_compare_with_headers(new_upstreams: &UpstreamsMap, new_client
             extraparams: config.extraparams.clone(),
         };
 
-        print_upstreams(&tosend.upstreams, &tosend.extraparams);
+        print_upstreams(&tosend.upstreams);
         return Some(tosend);
     }
     None

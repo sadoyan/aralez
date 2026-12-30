@@ -5,7 +5,7 @@ use crate::logging::core::access_log;
 use crate::utils::lazylock::{CACHE_LOCK, CACHE_TTL, EVICTION, LOCALHOST, RATE_LIMITER, REQUESTS_4XX, REVERSE_STORE, UPSTREAMS};
 use crate::utils::metrics::*;
 use crate::utils::normalize::normalize_path;
-use crate::utils::types::{AppConfig, Extraparams, Headers, InnerMap, UpstreamsIdMap, UpstreamsMap};
+use crate::utils::types::{AppConfig, Headers, InnerMap, UpstreamsIdMap, UpstreamsMap};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -34,9 +35,9 @@ pub struct LB {
     pub client_headers: Arc<ArcSwap<Headers>>,
     pub server_headers: Arc<ArcSwap<Headers>>,
     pub config: Arc<AppConfig>,
-    pub extraparams: Arc<ArcSwap<Extraparams>>,
     pub cache_enabled: bool,
     pub master_server: bool,
+    pub(crate) sticky_sessions: Arc<AtomicU64>,
 }
 
 pub struct Context {
@@ -44,10 +45,10 @@ pub struct Context {
     start_time: Instant,
     hostname: Option<Arc<str>>,
     upstream_peer: Option<Arc<InnerMap>>,
-    extraparams: arc_swap::Guard<Arc<Extraparams>>,
     client_headers: Option<Vec<(String, Arc<str>)>>,
     normal_url: Option<Box<str>>,
     x4xx_limit: u32,
+    sticky_sessions: u64,
 }
 
 thread_local! {
@@ -62,17 +63,16 @@ impl ProxyHttp for LB {
             start_time: Instant::now(),
             hostname: None,
             upstream_peer: None,
-            extraparams: self.extraparams.load(),
             client_headers: None,
             normal_url: None,
             x4xx_limit: 0,
+            sticky_sessions: 0,
         }
     }
 
     fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
         let host = ctx.hostname.as_deref().unwrap_or("default");
         let path = ctx.normal_url.as_deref().unwrap_or_else(|| session.req_header().uri.path());
-        // let path = path.map_or("/", |pq| pq.as_str());
         let primary_key = KEY_BUF.with(|buf| {
             let mut b = buf.borrow_mut();
             b.clear();
@@ -86,7 +86,7 @@ impl ProxyHttp for LB {
         if !self.cache_enabled || session.req_header().method != Method::GET {
             return Ok(());
         }
-        let has_auth = ctx.upstream_peer.as_ref().is_some_and(|m| m.authorization.is_some()) || ctx.extraparams.authentication.is_some();
+        let has_auth = ctx.upstream_peer.as_ref().is_some_and(|m| m.authorization.is_some());
         if has_auth || session.get_header("range").is_some() {
             return Ok(());
         }
@@ -136,8 +136,9 @@ impl ProxyHttp for LB {
         ACTIVE_SESSIONS.inc();
         let hostname = return_header_host_from_upstream(session);
         _ctx.hostname = hostname;
+        _ctx.sticky_sessions = self.sticky_sessions.load(Ordering::Acquire);
         let mut backend_id = None;
-        if _ctx.extraparams.sticky_sessions > 0 {
+        if _ctx.sticky_sessions > 0 {
             if let Some(cookies) = session.req_header().headers.get("cookie") {
                 if let Ok(cookie_str) = cookies.to_str() {
                     if let Some(pos) = cookie_str.find("backend_id=") {
@@ -169,7 +170,7 @@ impl ProxyHttp for LB {
                 match optioninnermap {
                     None => return Ok(false),
                     Some(ref innermap) => {
-                        if let Some(auth) = _ctx.extraparams.authentication.as_ref().or(innermap.authorization.as_ref()) {
+                        if let Some(auth) = innermap.authorization.as_ref() {
                             match authenticate(auth, session).await {
                                 AuthOutcome::Allowed => {}
                                 AuthOutcome::Responded => return Ok(true),
@@ -179,15 +180,13 @@ impl ProxyHttp for LB {
                                 }
                             }
                         }
-                        let rate = if innermap.rate_limit > 0 { innermap.rate_limit } else { _ctx.extraparams.rate_limit };
-                        let xrate = if innermap.x4xx_limit > 0 { innermap.x4xx_limit } else { _ctx.extraparams.x4xx_limit };
-                        if xrate > 0 || rate > 0 {
+                        if innermap.x4xx_limit > 0 || innermap.rate_limit > 0 {
                             let rate_key = session.client_addr().and_then(|addr| addr.as_inet()).map(|inet| inet.ip());
-                            if xrate > 0 {
-                                _ctx.x4xx_limit = xrate;
+                            if innermap.x4xx_limit > 0 {
+                                _ctx.x4xx_limit = innermap.x4xx_limit;
                                 if let Some(rk) = rate_key {
                                     let count = REQUESTS_4XX.get(&rk).unwrap_or(0);
-                                    if count > xrate {
+                                    if count > innermap.x4xx_limit {
                                         let header = ResponseHeader::build(429, None)?;
                                         session.set_keepalive(None);
                                         session.write_response_header(Box::new(header), true).await?;
@@ -195,9 +194,9 @@ impl ProxyHttp for LB {
                                     }
                                 }
                             }
-                            if rate > 0 {
+                            if innermap.rate_limit > 0 {
                                 let curr_window_requests = RATE_LIMITER.observe(&rate_key, 1);
-                                if curr_window_requests > rate {
+                                if curr_window_requests > innermap.rate_limit {
                                     let header = ResponseHeader::build(429, None)?;
                                     session.set_keepalive(None);
                                     session.write_response_header(Box::new(header), true).await?;
@@ -219,7 +218,7 @@ impl ProxyHttp for LB {
                             return Ok(true);
                         }
 
-                        if _ctx.extraparams.to_https || innermap.to_https {
+                        if innermap.to_https {
                             if let Some(stream) = session.stream() {
                                 if stream.get_ssl().is_none() {
                                     if let Some(host) = _ctx.hostname.as_ref() {
@@ -262,7 +261,7 @@ impl ProxyHttp for LB {
                         peer.options.verify_cert = false;
                         peer.options.verify_hostname = false;
                     }
-                    if ctx.extraparams.sticky_sessions > 0 {
+                    if ctx.sticky_sessions > 0 {
                         let mut s = String::with_capacity(64);
                         write!(
                             &mut s,
@@ -338,7 +337,7 @@ impl ProxyHttp for LB {
         Ok(())
     }
     async fn response_filter(&self, _session: &mut Session, _upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
-        if ctx.extraparams.sticky_sessions > 0 {
+        if ctx.sticky_sessions > 0 {
             if let Some(bid) = &ctx.backend_id {
                 let tt = if let Some(existing) = REVERSE_STORE.get(bid) {
                     existing.value().clone()
@@ -356,7 +355,7 @@ impl ProxyHttp for LB {
                 buf.push_str("backend_id=");
                 buf.push_str(&tt);
                 buf.push_str("; Path=/; Max-Age=");
-                buf.push_str(&ctx.extraparams.sticky_sessions.to_string());
+                buf.push_str(&ctx.sticky_sessions.to_string());
                 buf.push_str("; HttpOnly; SameSite=Lax");
                 let _ = _upstream_response.append_header("set-cookie", buf.as_str());
             }
