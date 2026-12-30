@@ -101,7 +101,14 @@ fn patterns_for(path: &str) -> Vec<String> {
         return vec!["/".into(), "/{*rest}".into()];
     }
     let pat = to_pattern(path);
-    if pat.contains("{*") { vec![pat] } else { vec![pat.clone(), format!("{pat}/{{*rest}}")] }
+    if pat.contains("{*") {
+        vec![pat]
+    } else if pat == "/" {
+        vec!["/".into(), "/{*rest}".into()]
+    } else {
+        let trimmed = pat.trim_end_matches('/');
+        vec![trimmed.to_string(), format!("{trimmed}/"), format!("{trimmed}/{{*rest}}")]
+    }
 }
 
 fn build_tree<T, N>(routes: impl IntoIterator<Item = (Arc<str>, T)>, make: impl Fn(T, Option<Arc<N>>) -> N) -> Result<Router<Arc<N>>, (String, InsertError)> {

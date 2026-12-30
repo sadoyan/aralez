@@ -72,7 +72,12 @@ impl ProxyHttp for LB {
 
     fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
         let host = ctx.hostname.as_deref().unwrap_or("default");
-        let path = ctx.normal_url.as_deref().unwrap_or_else(|| session.req_header().uri.path());
+
+        let path = match session.req_header().uri.path_and_query() {
+            Some(pq) => pq.as_str(),
+            None => session.req_header().uri.path(),
+        };
+
         let primary_key = KEY_BUF.with(|buf| {
             let mut b = buf.borrow_mut();
             b.clear();
